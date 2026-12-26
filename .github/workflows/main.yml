@@ -1,0 +1,341 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no" />
+  <title>Open-World 3D Terrain Explorer</title>
+  <style>
+    * { box-sizing: border-box; user-select: none; }
+    body { margin: 0; overflow: hidden; background: #0b132b; font-family: system-ui, sans-serif; color: #fff; }
+    #hud {
+      position: fixed; top: 16px; left: 16px; display: flex; gap: 12px; flex-wrap: wrap;
+      background: rgba(10, 15, 28, 0.65); backdrop-filter: blur(8px);
+      padding: 10px 16px; border-radius: 12px; border: 1px solid rgba(255,255,255,0.15);
+      font-size: 14px; font-weight: 600;
+    }
+    .pill span { color: #4cc9f0; }
+    #touch {
+      position: fixed; bottom: 20px; left: 20px; right: 20px;
+      display: flex; justify-content: space-between; pointer-events: none;
+    }
+    .pad { display: flex; gap: 10px; pointer-events: auto; }
+    button {
+      width: 58px; height: 58px; border-radius: 50%; border: 1px solid rgba(255,255,255,0.3);
+      background: rgba(15, 23, 42, 0.7); color: #fff; font-size: 18px; font-weight: 700;
+    }
+    button:active { background: #4cc9f0; color: #000; }
+    @media (min-width: 900px) { #touch { opacity: 0.35; } }
+  </style>
+</head>
+<body>
+  <div id="hud">
+    <div class="pill">Checkpoints: <span id="score">0</span></div>
+    <div class="pill">Speed: <span id="speed">0</span> km/h</div>
+    <div class="pill">Altitude: <span id="alt">0</span> m</div>
+    <div class="pill">Controls: <span>WASD / Arrows + Shift (Boost)</span></div>
+  </div>
+  <div id="touch">
+    <div class="pad">
+      <button data-key="KeyA">◀</button>
+      <button data-key="KeyD">▶</button>
+    </div>
+    <div class="pad">
+      <button data-key="KeyS">▼</button>
+      <button data-key="KeyW">▲</button>
+      <button data-key="ShiftLeft">⚡</button>
+    </div>
+  </div>
+
+  <script type="importmap">
+    { "imports": { "three": "https://unpkg.com" } }
+  </script>
+  <script type="module">
+    import * as THREE from 'three';
+
+    // --- SCENE, SKY & ATMOSPHERIC FOG ---
+    const scene = new THREE.Scene();
+    const skyColor = new THREE.Color(0x90c2e7);
+    scene.background = skyColor;
+    scene.fog = new THREE.FogExp2(0x90c2e7, 0.0024);
+
+    const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.5, 900);
+    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    renderer.setSize(innerWidth, innerHeight);
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.05;
+    document.body.appendChild(renderer.domElement);
+
+    // --- LIGHTING (SUN + HEMISPHERE) ---
+    const hemi = new THREE.HemisphereLight(0xdbeafe, 0x3f4e3c, 0.85);
+    scene.add(hemi);
+
+    const sun = new THREE.DirectionalLight(0xfff1d0, 2.2);
+    sun.castShadow = true;
+    sun.shadow.mapSize.set(2048, 2048);
+    sun.shadow.camera.near = 10;
+    sun.shadow.camera.far = 350;
+    const d = 110;
+    sun.shadow.camera.left = -d; sun.shadow.camera.right = d;
+    sun.shadow.camera.top = d; sun.shadow.camera.bottom = -d;
+    sun.shadow.bias = -0.0005;
+    scene.add(sun);
+    scene.add(sun.target);
+
+    // --- DETERMINISTIC NOISE & FRACTAL TERRAIN HEIGHT ---
+    const hash = (x, z) => {
+      const n = Math.sin(x * 127.1 + z * 311.7) * 43758.5453123;
+      return n - Math.floor(n);
+    };
+    const noise2D = (x, z) => {
+      const ix = Math.floor(x), iz = Math.floor(z);
+      const fx = x - ix, fz = z - iz;
+      const ux = fx * fx * (3 - 2 * fx), uz = fz * fz * (3 - 2 * fz);
+      const a = hash(ix, iz), b = hash(ix + 1, iz);
+      const c = hash(ix, iz + 1), e = hash(ix + 1, iz + 1);
+      return a + (b - a) * ux + (c - a) * uz + (a - b - c + e) * ux * uz;
+    };
+    const fbm = (x, z) => {
+      let val = 0, amp = 26, freq = 0.0055;
+      for (let i = 0; i < 5; i++) {
+        val += (noise2D(x * freq, z * freq) - 0.45) * amp;
+        freq *= 2.08;
+        amp *= 0.48;
+      }
+      // Carve gentle valley near spawn (0,0)
+      const dist = Math.hypot(x, z);
+      const flatten = Math.min(1, dist / 90);
+      return val * (0.25 + 0.75 * flatten);
+    };
+
+    const WORLD_SIZE = 1400;
+    const SEGMENTS = 320;
+    const WATER_LEVEL = -3.5;
+
+    const terrainGeo = new THREE.PlaneGeometry(WORLD_SIZE, WORLD_SIZE, SEGMENTS, SEGMENTS);
+    terrainGeo.rotateX(-Math.PI / 2);
+    const pos = terrainGeo.attributes.position;
+    const colors = new Float32Array(pos.count * 3);
+
+    for (let i = 0; i < pos.count; i++) {
+      const x = pos.getX(i), z = pos.getZ(i);
+      const y = fbm(x, z);
+      pos.setY(i, y);
+
+      const jitter = (hash(x * 0.3, z * 0.3) - 0.5) * 0.06;
+      let r, g, b;
+      if (y < WATER_LEVEL + 1.2) { r = 0.76; g = 0.70; b = 0.52; }       // Sand / shore
+      else if (y < 10) { r = 0.22; g = 0.44; b = 0.21; }                 // Lush valley grass
+      else if (y < 22) { r = 0.33; g = 0.42; b = 0.26; }                 // Highland scrub
+      else if (y < 31) { r = 0.45; g = 0.44; b = 0.43; }                 // Alpine rock
+      else { r = 0.92; g = 0.94; b = 0.97; }                             // Snow peaks
+
+      colors[i * 3] = Math.min(1, Math.max(0, r + jitter));
+      colors[i * 3 + 1] = Math.min(1, Math.max(0, g + jitter));
+      colors[i * 3 + 2] = Math.min(1, Math.max(0, b + jitter));
+    }
+    terrainGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    terrainGeo.computeVertexNormals();
+
+    const terrain = new THREE.Mesh(
+      terrainGeo,
+      new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.92, metalness: 0.04 })
+    );
+    terrain.receiveShadow = true;
+    scene.add(terrain);
+
+    // --- REALISTIC WATER PLANE ---
+    const water = new THREE.Mesh(
+      new THREE.PlaneGeometry(WORLD_SIZE, WORLD_SIZE),
+      new THREE.MeshStandardMaterial({
+        color: 0x1d6fa5, roughness: 0.15, metalness: 0.65, transparent: true, opacity: 0.86
+      })
+    );
+    water.rotation.x = -Math.PI / 2;
+    water.position.y = WATER_LEVEL;
+    scene.add(water);
+
+    // --- INSTANCED FORESTS (1,200 TREES) & BOULDERS (500 ROCKS) ---
+    const TREE_COUNT = 1200;
+    const trunkGeo = new THREE.CylinderGeometry(0.25, 0.45, 2.6, 6);
+    trunkGeo.translate(0, 1.3, 0);
+    const foliageGeo = new THREE.ConeGeometry(2.1, 6.2, 7);
+    foliageGeo.translate(0, 5.0, 0);
+
+    const trunks = new THREE.InstancedMesh(trunkGeo, new THREE.MeshStandardMaterial({ color: 0x4a3525, roughness: 0.95 }), TREE_COUNT);
+    const crowns = new THREE.InstancedMesh(foliageGeo, new THREE.MeshStandardMaterial({ color: 0x1e4620, roughness: 0.85 }), TREE_COUNT);
+    trunks.castShadow = true; crowns.castShadow = true; crowns.receiveShadow = true;
+
+    const dummy = new THREE.Object3D();
+    let placedTrees = 0;
+    for (let i = 0; i < TREE_COUNT * 3 && placedTrees < TREE_COUNT; i++) {
+      const x = (hash(i, 1.3) - 0.5) * (WORLD_SIZE * 0.85);
+      const z = (hash(2.7, i) - 0.5) * (WORLD_SIZE * 0.85);
+      const y = fbm(x, z);
+      if (y > WATER_LEVEL + 1.8 && y < 21 && Math.hypot(x, z) > 16) {
+        const s = 0.75 + hash(i, 9.1) * 0.95;
+        dummy.position.set(x, y - 0.2, z);
+        dummy.rotation.set(0, hash(i, 4.4) * Math.PI * 2, 0);
+        dummy.scale.set(s, s * (0.9 + hash(i, 5.5) * 0.4), s);
+        dummy.updateMatrix();
+        trunks.setMatrixAt(placedTrees, dummy.matrix);
+        crowns.setMatrixAt(placedTrees, dummy.matrix);
+        placedTrees++;
+      }
+    }
+    trunks.count = placedTrees; crowns.count = placedTrees;
+    scene.add(trunks, crowns);
+
+    const ROCK_COUNT = 500;
+    const rocks = new THREE.InstancedMesh(
+      new THREE.DodecahedronGeometry(1.4, 0),
+      new THREE.MeshStandardMaterial({ color: 0x6b7075, roughness: 0.95 }),
+      ROCK_COUNT
+    );
+    rocks.castShadow = true; rocks.receiveShadow = true;
+    let placedRocks = 0;
+    for (let i = 0; i < ROCK_COUNT * 2 && placedRocks < ROCK_COUNT; i++) {
+      const x = (hash(i, 8.2) - 0.5) * (WORLD_SIZE * 0.88);
+      const z = (hash(6.1, i) - 0.5) * (WORLD_SIZE * 0.88);
+      const y = fbm(x, z);
+      if (y > WATER_LEVEL && Math.hypot(x, z) > 14) {
+        dummy.position.set(x, y - 0.3, z);
+        dummy.rotation.set(hash(i, 1) * 3, hash(i, 2) * 3, hash(i, 3) * 3);
+        const s = 0.6 + hash(i, 7) * 2.2;
+        dummy.scale.set(s, s * 0.7, s);
+        dummy.updateMatrix();
+        rocks.setMatrixAt(placedRocks++, dummy.matrix);
+      }
+    }
+    rocks.count = placedRocks;
+    scene.add(rocks);
+
+    // --- DETAILED EXPLORATION ROVER ---
+    const rover = new THREE.Group();
+    const chassis = new THREE.Mesh(
+      new THREE.BoxGeometry(2.1, 0.85, 3.8),
+      new THREE.MeshStandardMaterial({ color: 0xd9381e, roughness: 0.35, metalness: 0.4 })
+    );
+    chassis.position.y = 0.95;
+    chassis.castShadow = true;
+    const cabin = new THREE.Mesh(
+      new THREE.BoxGeometry(1.75, 0.75, 1.9),
+      new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.15, metalness: 0.8 })
+    );
+    cabin.position.set(0, 1.65, -0.2);
+    cabin.castShadow = true;
+    rover.add(chassis, cabin);
+
+    const wheelGeo = new THREE.CylinderGeometry(0.58, 0.58, 0.48, 16);
+    wheelGeo.rotateZ(Math.PI / 2);
+    const wheelMat = new THREE.MeshStandardMaterial({ color: 0x18181b, roughness: 0.85 });
+    const wheels = [[-1.15, 0.58, 1.25], [1.15, 0.58, 1.25], [-1.15, 0.58, -1.25], [1.15, 0.58, -1.25]].map(p => {
+      const w = new THREE.Mesh(wheelGeo, wheelMat);
+      w.position.set(...p);
+      w.castShadow = true;
+      rover.add(w);
+      return w;
+    });
+    scene.add(rover);
+
+    // --- CHECKPOINT BEACON ---
+    let score = 0;
+    const beacon = new THREE.Mesh(
+      new THREE.CylinderGeometry(3.2, 3.2, 60, 20, 1, true),
+      new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.35, side: THREE.DoubleSide })
+    );
+    scene.add(beacon);
+
+    function placeBeacon() {
+      const angle = Math.random() * Math.PI * 2;
+      const dist = 70 + Math.random() * 140;
+      const bx = THREE.MathUtils.clamp(rover.position.x + Math.cos(angle) * dist, -600, 600);
+      const bz = THREE.MathUtils.clamp(rover.position.z + Math.sin(angle) * dist, -600, 600);
+      beacon.position.set(bx, fbm(bx, bz) + 28, bz);
+    }
+    placeBeacon();
+
+    // --- INPUT HANDLING ---
+    const keys = {};
+    addEventListener('keydown', e => keys[e.code] = true);
+    addEventListener('keyup', e => keys[e.code] = false);
+    document.querySelectorAll('#touch button').forEach(btn => {
+      const code = btn.dataset.key;
+      btn.addEventListener('pointerdown', () => keys[code] = true);
+      btn.addEventListener('pointerup', () => keys[code] = false);
+      btn.addEventListener('pointerleave', () => keys[code] = false);
+    });
+    addEventListener('resize', () => {
+      camera.aspect = innerWidth / innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(innerWidth, innerHeight);
+    });
+
+    // --- SIMULATION LOOP ---
+    let yaw = 0, velocity = 0, timeOfDay = 0.8;
+    const clock = new THREE.Clock();
+    const scoreEl = document.getElementById('score');
+    const speedEl = document.getElementById('speed');
+    const altEl = document.getElementById('alt');
+
+    function animate() {
+      requestAnimationFrame(animate);
+      const dt = Math.min(clock.getDelta(), 0.05);
+
+      // Slow dynamic sun cycle
+      timeOfDay += dt * 0.015;
+      const sunAngle = timeOfDay;
+      sun.position.set(
+        rover.position.x + Math.cos(sunAngle) * 140,
+        Math.sin(sunAngle) * 140 + 40,
+        rover.position.z + 80
+      );
+      sun.target.position.copy(rover.position);
+
+      // Steering & acceleration physics
+      const throttle = ((keys.KeyW || keys.ArrowUp) ? 1 : 0) - ((keys.KeyS || keys.ArrowDown) ? 1 : 0);
+      const maxSpeed = keys.ShiftLeft ? 54 : 30;
+      velocity += (throttle * maxSpeed - velocity) * Math.min(1, dt * 3.2);
+
+      const steer = ((keys.KeyA || keys.ArrowLeft) ? 1 : 0) - ((keys.KeyD || keys.ArrowRight) ? 1 : 0);
+      yaw += steer * 1.9 * dt * Math.sign(velocity || 1);
+
+      rover.position.x = THREE.MathUtils.clamp(rover.position.x + Math.sin(yaw) * velocity * dt, -670, 670);
+      rover.position.z = THREE.MathUtils.clamp(rover.position.z + Math.cos(yaw) * velocity * dt, -670, 670);
+
+      // Sample terrain slope so rover tilts realistically over hills
+      const eps = 1.4;
+      const hC = Math.max(WATER_LEVEL - 0.4, fbm(rover.position.x, rover.position.z));
+      const hF = Math.max(WATER_LEVEL - 0.4, fbm(rover.position.x + Math.sin(yaw) * eps, rover.position.z + Math.cos(yaw) * eps));
+      const hR = Math.max(WATER_LEVEL - 0.4, fbm(rover.position.x + Math.cos(yaw) * eps, rover.position.z - Math.sin(yaw) * eps));
+
+      rover.position.y = hC;
+      rover.rotation.set(0, yaw, 0);
+      rover.rotateX(-Math.atan2(hF - hC, eps));
+      rover.rotateZ(Math.atan2(hR - hC, eps));
+      wheels.forEach(w => w.rotation.x += velocity * dt * 1.6);
+
+      // Checkpoint capture
+      if (Math.hypot(rover.position.x - beacon.position.x, rover.position.z - beacon.position.z) < 6.5) {
+        score++;
+        scoreEl.textContent = score;
+        placeBeacon();
+      }
+
+      // Smooth chase camera
+      const camOffset = new THREE.Vector3(-Math.sin(yaw) * 11, 5.2, -Math.cos(yaw) * 11);
+      const desiredCam = rover.position.clone().add(camOffset);
+      desiredCam.y = Math.max(desiredCam.y, fbm(desiredCam.x, desiredCam.z) + 2.2);
+      camera.position.lerp(desiredCam, 0.1);
+      camera.lookAt(rover.position.x, rover.position.y + 1.8, rover.position.z);
+
+      speedEl.textContent = Math.abs(Math.round(velocity * 2.4));
+      altEl.textContent = Math.round(hC + 4);
+      renderer.render(scene, camera);
+    }
+    animate();
+  </script>
+</body>
+</html>
